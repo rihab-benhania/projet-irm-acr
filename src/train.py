@@ -1,0 +1,225 @@
+"""
+Entraînement d'un modèle avec suivi MLflow
+
+Exemples (depuis la racine du projet) :
+    python -m src.train --model cnn --epochs 2 --limit 20     # test rapide
+    python -m src.train --model cnn                            # vrai entraînement
+    python -m src.train --model cnn --resume                   # reprendre après une interruption
+
+Le test set n'est PAS utilisé ici : il servira une seule fois, à l'évaluation finale.
+"""
+import argparse
+import random
+import time
+
+import matplotlib
+matplotlib.use("Agg")   # figures sans fenêtre (enregistrées dans MLflow)
+import matplotlib.pyplot as plt
+import mlflow
+import numpy as np
+import torch
+from sklearn.metrics import f1_score
+from torch import nn
+
+from src.config import PROJECT_ROOT, SEED, setup_mlflow
+from src.data import get_class_weights, get_dataloaders, load_norm_stats
+from src.models import SimpleCNN, count_parameters
+
+MODELS_DIR = PROJECT_ROOT / "models"
+
+
+def get_args():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", default="cnn", choices=["cnn"])
+    parser.add_argument("--epochs", type=int, default=30)
+    parser.add_argument("--batch-size", type=int, default=32)
+    parser.add_argument("--lr", type=float, default=1e-3)
+    parser.add_argument("--weight-decay", type=float, default=1e-4)
+    parser.add_argument("--patience", type=int, default=7, help="arrêt si la val ne s'améliore plus")
+    parser.add_argument("--no-class-weights", action="store_true", help="loss sans pondération")
+    parser.add_argument("--run-name", default=None)
+    parser.add_argument("--resume", action="store_true", help="reprendre le dernier checkpoint")
+    parser.add_argument("--limit", type=int, default=None, help="nb max de batchs par époque (test rapide)")
+    parser.add_argument("--num-workers", type=int, default=2)
+    return parser.parse_args()
+
+
+def set_seed(seed):
+    """Même graine partout pour des résultats reproductibles."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def build_model(name):
+    """Crée le modèle et indique le nombre de canaux attendus."""
+    if name == "cnn":
+        return SimpleCNN(in_channels=1), 1
+    raise ValueError(f"Modèle inconnu : {name}")
+
+
+def run_epoch(model, loader, loss_fn, device, optimizer=None, scaler=None, limit=None):
+    """Une époque. Avec optimizer : entraînement. Sans : évaluation (pas de mise à jour)."""
+    training = optimizer is not None
+    model.train(training)
+    total_loss, all_preds, all_labels = 0.0, [], []
+
+    for i, (images, labels) in enumerate(loader):
+        if limit and i >= limit:
+            break
+        images, labels = images.to(device, non_blocking=True), labels.to(device, non_blocking=True)
+
+        with torch.set_grad_enabled(training):
+            # Mixed precision : calculs en float16 sur GPU (plus rapide, moins de mémoire)
+            with torch.autocast(device_type=device, dtype=torch.float16, enabled=(device == "cuda")):
+                scores = model(images)
+                loss = loss_fn(scores, labels)
+
+            if training:
+                optimizer.zero_grad()
+                scaler.scale(loss).backward()   # calcul des gradients
+                scaler.step(optimizer)          # mise à jour des poids
+                scaler.update()
+
+        total_loss += loss.item() * len(labels)
+        all_preds += scores.argmax(dim=1).tolist()
+        all_labels += labels.tolist()
+
+    all_preds, all_labels = np.array(all_preds), np.array(all_labels)
+    return {
+        "loss": total_loss / len(all_labels),
+        "accuracy": float((all_preds == all_labels).mean()),
+        "macro_f1": float(f1_score(all_labels, all_preds, average="macro")),
+    }
+
+
+def plot_curves(history):
+    """Courbes loss et accuracy (train vs validation)."""
+    epochs = range(1, len(history["train_loss"]) + 1)
+    fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+    for ax, metric in zip(axes, ["loss", "accuracy"]):
+        ax.plot(epochs, history[f"train_{metric}"], marker="o", label="train")
+        ax.plot(epochs, history[f"val_{metric}"], marker="o", label="validation")
+        ax.set_title(metric.capitalize())
+        ax.set_xlabel("Époque")
+        ax.legend()
+    plt.tight_layout()
+    return fig
+
+
+def main():
+    args = get_args()
+    set_seed(SEED)
+    device = "cuda" if torch.cuda.is_available() else "cpu"
+    run_name = args.run_name or args.model
+    MODELS_DIR.mkdir(exist_ok=True)
+    last_path = MODELS_DIR / f"{run_name}_last.pt"   # checkpoint de chaque époque (pour reprendre)
+    best_path = MODELS_DIR / f"{run_name}_best.pt"   # meilleur modèle (selon la validation)
+
+    # Données et modèle
+    model, channels = build_model(args.model)
+    model = model.to(device)
+    loaders = get_dataloaders(args.batch_size, channels, args.num_workers)
+    class_weights = None if args.no_class_weights else get_class_weights().to(device)
+    loss_fn = nn.CrossEntropyLoss(weight=class_weights)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
+    # Le learning rate est divisé par 2 si la loss de validation stagne 3 époques
+    scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=3)
+    scaler = torch.amp.GradScaler(device, enabled=(device == "cuda"))
+
+    history = {k: [] for k in ["train_loss", "train_accuracy", "val_loss", "val_accuracy"]}
+    start_epoch, best_f1, epochs_without_progress, run_id = 1, -1.0, 0, None
+
+    # Reprise d'un entraînement interrompu
+    if args.resume and last_path.exists():
+        checkpoint = torch.load(last_path, map_location=device)
+        model.load_state_dict(checkpoint["model"])
+        optimizer.load_state_dict(checkpoint["optimizer"])
+        scheduler.load_state_dict(checkpoint["scheduler"])
+        scaler.load_state_dict(checkpoint["scaler"])
+        start_epoch = checkpoint["epoch"] + 1
+        best_f1 = checkpoint["best_f1"]
+        epochs_without_progress = checkpoint["epochs_without_progress"]
+        history = checkpoint["history"]
+        run_id = checkpoint["run_id"]
+        print(f"Reprise à l'époque {start_epoch} (meilleure Macro-F1 val : {best_f1:.3f})")
+
+    setup_mlflow("02_entrainement")
+    with mlflow.start_run(run_id=run_id, run_name=run_name) as run:
+        if run_id is None:   # nouveau run : on enregistre la configuration
+            stats = load_norm_stats()
+            mlflow.log_params({
+                "architecture": args.model,
+                "parametres_appris": count_parameters(model),
+                "epochs_max": args.epochs,
+                "batch_size": args.batch_size,
+                "learning_rate": args.lr,
+                "weight_decay": args.weight_decay,
+                "optimizer": "AdamW",
+                "scheduler": "ReduceLROnPlateau(factor=0.5, patience=3)",
+                "loss": "CrossEntropy pondérée" if class_weights is not None else "CrossEntropy",
+                "early_stopping_patience": args.patience,
+                "pretraitement": "masquage texte, carré, 224x224",
+                "normalisation": f"mean={stats['mean']}, std={stats['std']} (train)",
+                "augmentation": "flip H, rotation 10°, translation 5%, zoom 5%, luminosité/contraste 10%",
+                "mixed_precision": device == "cuda",
+                "nb_images_train": len(loaders["train"].dataset),
+                "nb_images_val": len(loaders["val"].dataset),
+                "seed": SEED,
+            })
+
+        for epoch in range(start_epoch, args.epochs + 1):
+            start = time.time()
+            train_metrics = run_epoch(model, loaders["train"], loss_fn, device, optimizer, scaler, args.limit)
+            val_metrics = run_epoch(model, loaders["val"], loss_fn, device, limit=args.limit)
+            scheduler.step(val_metrics["loss"])
+
+            # Historique + MLflow
+            for name, value in train_metrics.items():
+                mlflow.log_metric(f"train_{name}", value, step=epoch)
+            for name, value in val_metrics.items():
+                mlflow.log_metric(f"val_{name}", value, step=epoch)
+            mlflow.log_metric("learning_rate", optimizer.param_groups[0]["lr"], step=epoch)
+            for metric in ["loss", "accuracy"]:
+                history[f"train_{metric}"].append(train_metrics[metric])
+                history[f"val_{metric}"].append(val_metrics[metric])
+
+            # Meilleur modèle = meilleure Macro-F1 en validation
+            improved = val_metrics["macro_f1"] > best_f1
+            if improved:
+                best_f1 = val_metrics["macro_f1"]
+                epochs_without_progress = 0
+                torch.save({"model": model.state_dict(), "architecture": args.model,
+                            "channels": channels, "epoch": epoch}, best_path)
+            else:
+                epochs_without_progress += 1
+
+            print(f"Époque {epoch:2d}/{args.epochs} | "
+                  f"train loss {train_metrics['loss']:.3f} acc {train_metrics['accuracy']:.3f} | "
+                  f"val loss {val_metrics['loss']:.3f} acc {val_metrics['accuracy']:.3f} "
+                  f"F1 {val_metrics['macro_f1']:.3f} | {time.time() - start:.0f} s"
+                  + ("  <- meilleur" if improved else ""))
+
+            # Checkpoint complet pour pouvoir reprendre
+            torch.save({"model": model.state_dict(), "optimizer": optimizer.state_dict(),
+                        "scheduler": scheduler.state_dict(), "scaler": scaler.state_dict(),
+                        "epoch": epoch, "best_f1": best_f1, "history": history,
+                        "epochs_without_progress": epochs_without_progress,
+                        "run_id": run.info.run_id}, last_path)
+
+            if epochs_without_progress >= args.patience:
+                print(f"Arrêt anticipé : pas d'amélioration depuis {args.patience} époques")
+                break
+
+        # Résultats finaux dans MLflow
+        mlflow.log_metric("best_val_macro_f1", best_f1)
+        mlflow.log_figure(plot_curves(history), "figures/courbes_apprentissage.png")
+        mlflow.log_artifact(str(best_path), artifact_path="model")
+        print(f"\nMeilleure Macro-F1 validation : {best_f1:.3f}")
+        print(f"Modèle enregistré : {best_path}")
+        print(f"Run MLflow : {run.info.run_id}")
+
+
+if __name__ == "__main__":
+    main()
