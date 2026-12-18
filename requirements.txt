@@ -1,0 +1,13 @@
+--extra-index-url https://download.pytorch.org/whl/cu132
+torch==2.16.0+cu132
+torchvision==0.29.2+cu132
+numpy==2.5.5
+pandas==3.1.2
+matplotlib==3.11.2
+seaborn==0.13.2
+scikit-learn==1.10.0
+pillow==13.0.0
+mlflow==3.18.2
+streamlit==1.68.0
+grad-cam==1.5.7
+ipykernel==7.4.0

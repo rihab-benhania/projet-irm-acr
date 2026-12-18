@@ -1,0 +1,14 @@
+# Données médicales : jamais dans Git
+data/raw/
+data/inventory.csv
+*.jpg
+*.zip
+
+# Résultats volumineux
+models/
+mlruns/
+
+# Environnement Python
+.venv/
+__pycache__/
+.ipynb_checkpoints/
