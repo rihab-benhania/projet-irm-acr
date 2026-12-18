@@ -1,8 +1,12 @@
 """
 Création de l'inventaire des images .
 
-L'inventaire est un tableau qui recense toutes les images du dataset
-et leurs informations : classe ACR, patiente, sein, phase IRM et numéro de coupe.
+L'inventaire est un tableau récapitulatif (les métadonnées) qui décrit 
+chaque image du dataset sans contenir les pixels des images.
+ Chaque ligne correspond à une image et donne ses informations 
+ utiles : patient_id, side, phase, slice, path (le chemin vers l'image), 
+label (ACR2–ACR5), width, height, et breast_id
+
 
 Il permet de vérifier et d'organiser les données avant le prétraitement
 et la séparation des patientes en Train, Validation et Test.
