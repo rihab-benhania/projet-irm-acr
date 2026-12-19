@@ -23,14 +23,13 @@ from torch import nn
 
 from src.config import PROJECT_ROOT, SEED, setup_mlflow
 from src.data import get_class_weights, get_dataloaders, load_norm_stats
-from src.models import SimpleCNN, count_parameters
-
+from src.models import ResNet18Classifier, SimpleCNN, count_parameters
 MODELS_DIR = PROJECT_ROOT / "models"
 
 
 def get_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default="cnn", choices=["cnn"])
+    parser.add_argument("--model", default="cnn", choices=["cnn", "resnet18"])
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -55,9 +54,10 @@ def set_seed(seed):
 def build_model(name):
     """Crée le modèle et indique le nombre de canaux attendus."""
     if name == "cnn":
-        return SimpleCNN(in_channels=1), 1
+        return SimpleCNN(in_channels=1), 1                    # approche 1 : 1 canal (gris)
+    if name == "resnet18":
+        return ResNet18Classifier(trainable_layers=0), 3      # approche 2 : 3 canaux (comme ImageNet)
     raise ValueError(f"Modèle inconnu : {name}")
-
 
 def run_epoch(model, loader, loss_fn, device, optimizer=None, scaler=None, limit=None):
     """Une époque. Avec optimizer : entraînement. Sans : évaluation (pas de mise à jour)."""
@@ -123,8 +123,8 @@ def main():
     loaders = get_dataloaders(args.batch_size, channels, args.num_workers)
     class_weights = None if args.no_class_weights else get_class_weights().to(device)
     loss_fn = nn.CrossEntropyLoss(weight=class_weights)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=args.lr, weight_decay=args.weight_decay)
-    # Le learning rate est divisé par 2 si la loss de validation stagne 3 époques
+    trainable_params = [p for p in model.parameters() if p.requires_grad]   # les couches figées sont ignorées
+    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)    # Le learning rate est divisé par 2 si la loss de validation stagne 3 époques
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=3)
     scaler = torch.amp.GradScaler(device, enabled=(device == "cuda"))
 
@@ -152,6 +152,8 @@ def main():
             mlflow.log_params({
                 "architecture": args.model,
                 "parametres_appris": count_parameters(model),
+                "parametres_total": count_parameters(model, trainable_only=False),
+                "preentrainement": "ImageNet" if args.model != "cnn" else "aucun",
                 "epochs_max": args.epochs,
                 "batch_size": args.batch_size,
                 "learning_rate": args.lr,
