@@ -1,9 +1,11 @@
 """
-Entraînement d'un modèle avec suivi MLflow
+Entraînement d'un modèle avec suivi MLflow.
 
 Exemples (depuis la racine du projet) :
     python -m src.train --model cnn --epochs 2 --limit 20     # test rapide
-    python -m src.train --model cnn                            # vrai entraînement
+    python -m src.train --model cnn                            # approche 1
+    python -m src.train --model resnet18                       # approche 2
+    python -m src.train --model resnet18_ft                    # approche 3 (réglages dans le README)
     python -m src.train --model cnn --resume                   # reprendre après une interruption
 
 Le test set n'est PAS utilisé ici : il servira une seule fois, à l'évaluation finale.
@@ -24,12 +26,13 @@ from torch import nn
 from src.config import PROJECT_ROOT, SEED, setup_mlflow
 from src.data import get_class_weights, get_dataloaders, load_norm_stats
 from src.models import ResNet18Classifier, SimpleCNN, count_parameters
+
 MODELS_DIR = PROJECT_ROOT / "models"
 
 
 def get_args():
     parser = argparse.ArgumentParser()
-    parser.add_argument("--model", default="cnn", choices=["cnn", "resnet18"])
+    parser.add_argument("--model", default="cnn", choices=["cnn", "resnet18", "resnet18_ft"])
     parser.add_argument("--epochs", type=int, default=30)
     parser.add_argument("--batch-size", type=int, default=32)
     parser.add_argument("--lr", type=float, default=1e-3)
@@ -40,6 +43,11 @@ def get_args():
     parser.add_argument("--resume", action="store_true", help="reprendre le dernier checkpoint")
     parser.add_argument("--limit", type=int, default=None, help="nb max de batchs par époque (test rapide)")
     parser.add_argument("--num-workers", type=int, default=2)
+    # Réglages ajoutés pour l'approche 3 (régularisation du fine-tuning)
+    parser.add_argument("--trainable-layers", type=int, default=2, help="blocs ResNet ré-entraînés (1 = layer4)")
+    parser.add_argument("--dropout", type=float, default=0.3)
+    parser.add_argument("--label-smoothing", type=float, default=0.0)
+    parser.add_argument("--images-per-breast", type=int, default=None, help="images tirées par sein à chaque époque")
     return parser.parse_args()
 
 
@@ -51,13 +59,16 @@ def set_seed(seed):
     torch.cuda.manual_seed_all(seed)
 
 
-def build_model(name):
+def build_model(name, trainable_layers=2, dropout=0.3):
     """Crée le modèle et indique le nombre de canaux attendus."""
     if name == "cnn":
-        return SimpleCNN(in_channels=1), 1                    # approche 1 : 1 canal (gris)
+        return SimpleCNN(in_channels=1, dropout=dropout), 1   # approche 1 : 1 canal (gris)
     if name == "resnet18":
-        return ResNet18Classifier(trainable_layers=0), 3      # approche 2 : 3 canaux (comme ImageNet)
+        return ResNet18Classifier(trainable_layers=0, dropout=dropout), 3   # approche 2 : 3 canaux (comme ImageNet)
+    if name == "resnet18_ft":
+        return ResNet18Classifier(trainable_layers, dropout=dropout), 3     # approche 3 : derniers blocs ré-entraînés
     raise ValueError(f"Modèle inconnu : {name}")
+
 
 def run_epoch(model, loader, loss_fn, device, optimizer=None, scaler=None, limit=None):
     """Une époque. Avec optimizer : entraînement. Sans : évaluation (pas de mise à jour)."""
@@ -118,13 +129,23 @@ def main():
     best_path = MODELS_DIR / f"{run_name}_best.pt"   # meilleur modèle (selon la validation)
 
     # Données et modèle
-    model, channels = build_model(args.model)
+    model, channels = build_model(args.model, args.trainable_layers, args.dropout)
     model = model.to(device)
-    loaders = get_dataloaders(args.batch_size, channels, args.num_workers)
-    class_weights = None if args.no_class_weights else get_class_weights().to(device)
-    loss_fn = nn.CrossEntropyLoss(weight=class_weights)
-    trainable_params = [p for p in model.parameters() if p.requires_grad]   # les couches figées sont ignorées
-    optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)    # Le learning rate est divisé par 2 si la loss de validation stagne 3 époques
+    loaders = get_dataloaders(args.batch_size, channels, args.num_workers, args.images_per_breast)
+    per_breast = args.images_per_breast is not None   # avec ce tirage, la loss est pondérée par sein
+    class_weights = None if args.no_class_weights else get_class_weights(per_breast).to(device)
+    loss_fn = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=args.label_smoothing)
+    if args.model == "resnet18_ft":
+        # Fine-tuning : la nouvelle couche apprend vite, les blocs préentraînés 10 fois plus lentement
+        backbone_params = [p for block in model.trainable_blocks for p in block.parameters()]
+        optimizer = torch.optim.AdamW([
+            {"params": model.net.fc.parameters(), "lr": args.lr},
+            {"params": backbone_params, "lr": args.lr / 10},
+        ], weight_decay=args.weight_decay)
+    else:
+        trainable_params = [p for p in model.parameters() if p.requires_grad]   # les couches figées sont ignorées
+        optimizer = torch.optim.AdamW(trainable_params, lr=args.lr, weight_decay=args.weight_decay)
+    # Le learning rate est divisé par 2 si la loss de validation stagne 3 époques
     scheduler = torch.optim.lr_scheduler.ReduceLROnPlateau(optimizer, factor=0.5, patience=3)
     scaler = torch.amp.GradScaler(device, enabled=(device == "cuda"))
 
@@ -157,11 +178,16 @@ def main():
                 "epochs_max": args.epochs,
                 "batch_size": args.batch_size,
                 "learning_rate": args.lr,
+                "learning_rate_blocs_preentraines": args.lr / 10 if args.model == "resnet18_ft" else "-",
                 "weight_decay": args.weight_decay,
                 "optimizer": "AdamW",
                 "scheduler": "ReduceLROnPlateau(factor=0.5, patience=3)",
                 "loss": "CrossEntropy pondérée" if class_weights is not None else "CrossEntropy",
                 "early_stopping_patience": args.patience,
+                "blocs_reentraines": args.trainable_layers if args.model == "resnet18_ft" else "-",
+                "dropout": args.dropout,
+                "label_smoothing": args.label_smoothing,
+                "images_par_sein_par_epoque": args.images_per_breast or "toutes",
                 "pretraitement": "masquage texte, carré, 224x224",
                 "normalisation": f"mean={stats['mean']}, std={stats['std']} (train)",
                 "augmentation": "flip H, rotation 10°, translation 5%, zoom 5%, luminosité/contraste 10%",
@@ -193,7 +219,8 @@ def main():
                 best_f1 = val_metrics["macro_f1"]
                 epochs_without_progress = 0
                 torch.save({"model": model.state_dict(), "architecture": args.model,
-                            "channels": channels, "epoch": epoch}, best_path)
+                            "channels": channels, "epoch": epoch,
+                            "trainable_layers": args.trainable_layers, "dropout": args.dropout}, best_path)
             else:
                 epochs_without_progress += 1
 

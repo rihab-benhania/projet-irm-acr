@@ -36,7 +36,7 @@ import numpy as np
 import pandas as pd
 import torch
 from PIL import Image
-from torch.utils.data import DataLoader, Dataset
+from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
 from torchvision import transforms
 
 from src.config import CLASSES, INVENTORY_CSV, RAW_DIR, SEED, SPLITS_DIR
@@ -207,29 +207,49 @@ class MRIDataset(Dataset):
         return image, self.labels[index]
 
 
-def get_dataloaders(batch_size=16, channels=1, num_workers=2):
-    """Crée les DataLoader train, val et test."""
+def get_dataloaders(batch_size=16, channels=1, num_workers=2, images_per_breast=None):
+    """Crée les DataLoader train, val et test.
+
+    images_per_breast : si on donne un nombre (ex. 64), chaque époque tire au hasard
+    ce nombre d'images dans CHAQUE sein du train. Tous les seins pèsent alors pareil,
+    et le modèle revoit moins souvent les mêmes coupes presque identiques.
+    """
     stats = load_norm_stats()
     loaders = {}
     for name in ["train", "val", "test"]:
-        dataset = MRIDataset(load_split(name),
+        images = load_split(name)
+        dataset = MRIDataset(images,
                              get_transforms(name == "train", stats["mean"], stats["std"]),
                              channels)
+        generator = torch.Generator().manual_seed(SEED)   # même tirage à chaque lancement
+
+        sampler = None
+        if name == "train" and images_per_breast:
+            # Poids d'une image = 1 / nombre d'images de son sein -> chaque sein a le même poids total
+            breast_sizes = images.groupby("breast_id")["path"].transform("size")
+            sampler = WeightedRandomSampler(weights=(1 / breast_sizes).tolist(),
+                                            num_samples=images_per_breast * images["breast_id"].nunique(),
+                                            replacement=True, generator=generator)
+
         loaders[name] = DataLoader(dataset, batch_size=batch_size,
-                                   shuffle=(name == "train"),          # on mélange seulement le train
+                                   shuffle=(name == "train" and sampler is None),   # on mélange seulement le train
+                                   sampler=sampler,
                                    num_workers=num_workers,
                                    pin_memory=torch.cuda.is_available(),
                                    persistent_workers=num_workers > 0,
-                                   generator=torch.Generator().manual_seed(SEED))  # même ordre à chaque fois
+                                   generator=generator)
     return loaders
 
 
-def get_class_weights():
-    """Poids des classes pour la loss : une classe rare pèse plus lourd."""
-    counts = load_split("train")["label"].value_counts().reindex(CLASSES).to_numpy()
+def get_class_weights(per_breast=False):
+    """Poids des classes pour la loss : une classe rare pèse plus lourd.
+    per_breast=True : on compte les seins (à utiliser avec images_per_breast)."""
+    train = load_split("train")
+    if per_breast:
+        train = train.drop_duplicates("breast_id")
+    counts = train["label"].value_counts().reindex(CLASSES).to_numpy()
     weights = counts.sum() / (len(CLASSES) * counts)
     return torch.tensor(weights, dtype=torch.float32)
-
 
 def check_dataloaders():
     """Vérifications de l'étape 6."""
