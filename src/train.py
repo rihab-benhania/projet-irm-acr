@@ -48,8 +48,11 @@ def get_args():
     parser.add_argument("--dropout", type=float, default=0.3)
     parser.add_argument("--label-smoothing", type=float, default=0.0)
     parser.add_argument("--images-per-breast", type=int, default=None, help="images tirées par sein à chaque époque")
-    return parser.parse_args()
-
+    # Approche 3c : phases empilées en 3 canaux, ex. --phases 0,2,5
+    parser.add_argument("--phases", default=None, help="phases W utilisées comme canaux, ex. 0,2,5")
+    args = parser.parse_args()
+    args.phases = [int(p) for p in args.phases.split(",")] if args.phases else None
+    return args
 
 def set_seed(seed):
     """Même graine partout pour des résultats reproductibles."""
@@ -59,10 +62,11 @@ def set_seed(seed):
     torch.cuda.manual_seed_all(seed)
 
 
-def build_model(name, trainable_layers=2, dropout=0.3):
+def build_model(name, trainable_layers=2, dropout=0.3, phases=None):
     """Crée le modèle et indique le nombre de canaux attendus."""
     if name == "cnn":
-        return SimpleCNN(in_channels=1, dropout=dropout), 1   # approche 1 : 1 canal (gris)
+        channels = len(phases) if phases else 1                # 1 canal (gris) ou 1 canal par phase
+        return SimpleCNN(in_channels=channels, dropout=dropout), channels    
     if name == "resnet18":
         return ResNet18Classifier(trainable_layers=0, dropout=dropout), 3   # approche 2 : 3 canaux (comme ImageNet)
     if name == "resnet18_ft":
@@ -129,11 +133,12 @@ def main():
     best_path = MODELS_DIR / f"{run_name}_best.pt"   # meilleur modèle (selon la validation)
 
     # Données et modèle
-    model, channels = build_model(args.model, args.trainable_layers, args.dropout)
+    model, channels = build_model(args.model, args.trainable_layers, args.dropout, args.phases)
     model = model.to(device)
-    loaders = get_dataloaders(args.batch_size, channels, args.num_workers, args.images_per_breast)
+    loaders = get_dataloaders(args.batch_size, channels, args.num_workers, args.images_per_breast, args.phases)
     per_breast = args.images_per_breast is not None   # avec ce tirage, la loss est pondérée par sein
-    class_weights = None if args.no_class_weights else get_class_weights(per_breast).to(device)
+    train_table = loaders["train"].dataset.table       # les exemples du train réellement utilisés
+    class_weights = None if args.no_class_weights else get_class_weights(per_breast, train_table).to(device)
     loss_fn = nn.CrossEntropyLoss(weight=class_weights, label_smoothing=args.label_smoothing)
     if args.model == "resnet18_ft":
         # Fine-tuning : la nouvelle couche apprend vite, les blocs préentraînés 10 fois plus lentement
@@ -169,7 +174,7 @@ def main():
     setup_mlflow("02_entrainement")
     with mlflow.start_run(run_id=run_id, run_name=run_name) as run:
         if run_id is None:   # nouveau run : on enregistre la configuration
-            stats = load_norm_stats()
+            stats = load_norm_stats(args.phases)
             mlflow.log_params({
                 "architecture": args.model,
                 "parametres_appris": count_parameters(model),
@@ -188,12 +193,13 @@ def main():
                 "dropout": args.dropout,
                 "label_smoothing": args.label_smoothing,
                 "images_par_sein_par_epoque": args.images_per_breast or "toutes",
+                "phases": ",".join(f"W{p}" for p in args.phases) if args.phases else "une phase par image",
                 "pretraitement": "masquage texte, carré, 224x224",
                 "normalisation": f"mean={stats['mean']}, std={stats['std']} (train)",
                 "augmentation": "flip H, rotation 10°, translation 5%, zoom 5%, luminosité/contraste 10%",
                 "mixed_precision": device == "cuda",
-                "nb_images_train": len(loaders["train"].dataset),
-                "nb_images_val": len(loaders["val"].dataset),
+                "nb_exemples_train": len(loaders["train"].dataset),
+                "nb_exemples_val": len(loaders["val"].dataset),
                 "seed": SEED,
             })
 
@@ -220,7 +226,8 @@ def main():
                 epochs_without_progress = 0
                 torch.save({"model": model.state_dict(), "architecture": args.model,
                             "channels": channels, "epoch": epoch,
-                            "trainable_layers": args.trainable_layers, "dropout": args.dropout}, best_path)
+                            "trainable_layers": args.trainable_layers, "dropout": args.dropout,
+                            "phases": args.phases}, best_path)
             else:
                 epochs_without_progress += 1
 

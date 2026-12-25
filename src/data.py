@@ -24,6 +24,8 @@ ACRk_numéro_Ww_z.jpg
 - z      : numéro de la coupe.
 ----------------------------------------
 normalisation, Dataset et DataLoader PyTorch (python -m src.data --check)
+------------------------------
+  - approche 3c : une coupe = 3 phases empilées en 3 canaux (python -m src.data --check-phases)
 
 Pour exécuter ce fichier, se placer à la racine du projet et lancer :
     python -m src.data
@@ -135,7 +137,7 @@ def print_summary(inventory):
     print(f"- Tailles d'image : {inventory.groupby(['width', 'height']).size().to_dict()}")
     return patients
 # ---------------------------------------------------------------------------
-# Étape: Dataset et DataLoader PyTorch
+# Étape : Dataset et DataLoader PyTorch
 # ---------------------------------------------------------------------------
 STATS_JSON = SPLITS_DIR / "norm_stats.json"
 
@@ -148,32 +150,66 @@ def load_split(name):
     return data[data["split"] == name].reset_index(drop=True)
 
 
-def compute_norm_stats():
-    """Moyenne et écart-type des pixels, calculés sur le TRAIN uniquement."""
-    train = load_split("train")
-    total, total_sq, count = 0.0, 0.0, 0
-    for path in train["path"]:
-        pixels = np.asarray(preprocess(RAW_DIR / path), dtype=np.float64) / 255
-        total += pixels.sum()
-        total_sq += (pixels ** 2).sum()
-        count += pixels.size
-    mean = total / count
-    std = np.sqrt(total_sq / count - mean ** 2)
-    stats = {"mean": round(float(mean), 4), "std": round(float(std), 4), "nb_images": len(train)}
-    STATS_JSON.write_text(json.dumps(stats, indent=2))
+def load_multiphase_split(name, phases):
+    """Approche 3c : une ligne par COUPE, avec le chemin de chaque phase demandée.
+    Les coupes où une des phases manque sont écartées (seins P022 et P030 pour 0,2,5)."""
+    images = load_split(name)
+    images = images[images["phase"].isin(phases)]
+    table = images.pivot_table(index=["breast_id", "patient_id", "label", "slice"],
+                               columns="phase", values="path", aggfunc="first")
+    table = table.dropna().reset_index()                  # on garde les coupes complètes
+    table = table.rename(columns={p: f"path_w{p}" for p in phases})
+    return table
+
+
+def compute_norm_stats(phases=None):
+    """Moyenne et écart-type des pixels, calculés sur le TRAIN uniquement.
+    Sans phases : une valeur (canal gris). Avec phases : une valeur par phase (par canal)."""
+    if phases is None:
+        columns, train = ["path"], load_split("train")
+    else:
+        train = load_multiphase_split("train", phases)
+        columns = [f"path_w{p}" for p in phases]
+
+    means, stds = [], []
+    for column in columns:
+        total, total_sq, count = 0.0, 0.0, 0
+        for path in train[column]:
+            pixels = np.asarray(preprocess(RAW_DIR / path), dtype=np.float64) / 255
+            total += pixels.sum()
+            total_sq += (pixels ** 2).sum()
+            count += pixels.size
+        mean = total / count
+        means.append(round(float(mean), 4))
+        stds.append(round(float(np.sqrt(total_sq / count - mean ** 2)), 4))
+
+    stats = {"mean": means, "std": stds, "nb_exemples": len(train)}
+    stats_path(phases).write_text(json.dumps(stats, indent=2))
     return stats
 
 
-def load_norm_stats():
+def stats_path(phases=None):
+    """Un fichier de statistiques par configuration (gris ou multi-phases)."""
+    if phases is None:
+        return STATS_JSON
+    return SPLITS_DIR / f"norm_stats_phases_{'_'.join(map(str, phases))}.json"
+
+
+def load_norm_stats(phases=None):
     """Lit les statistiques enregistrées (les calcule si besoin)."""
-    if not STATS_JSON.exists():
-        return compute_norm_stats()
-    return json.loads(STATS_JSON.read_text())
+    path = stats_path(phases)
+    if not path.exists():
+        return compute_norm_stats(phases)
+    stats = json.loads(path.read_text())
+    if not isinstance(stats["mean"], list):   # ancien format (un seul nombre)
+        stats["mean"], stats["std"] = [stats["mean"]], [stats["std"]]
+    return stats
 
 
 def get_transforms(train, mean, std):
     """Transformations appliquées après le prétraitement.
-    La data augmentation n'est utilisée que pour le TRAIN."""
+    La data augmentation n'est utilisée que pour le TRAIN.
+    Avec 3 phases, la MÊME rotation / le même décalage s'applique aux 3 canaux."""
     steps = []
     if train:
         steps += [
@@ -183,52 +219,61 @@ def get_transforms(train, mean, std):
         ]
     steps += [
         transforms.ToTensor(),                                      # [0, 255] -> [0, 1]
-        transforms.Normalize([mean], [std]),                        # stats du train
+        transforms.Normalize(mean, std),                            # stats du train (une par canal)
     ]
     return transforms.Compose(steps)
 
 
 class MRIDataset(Dataset):
-    """Renvoie (image, classe) pour chaque ligne d'un ensemble."""
+    """Renvoie (image, classe) pour chaque ligne d'un ensemble.
+    - sans phases : une image = une coupe à une phase (canal gris, copié 3 fois si besoin)
+    - avec phases : une image = une coupe, chaque canal = une phase (W0, W2, W5...)"""
 
-    def __init__(self, images, transform, channels=1):
-        self.paths = images["path"].tolist()
-        self.labels = [CLASSES.index(label) for label in images["label"]]   # ACR2 -> 0 ... ACR5 -> 3
+    def __init__(self, table, transform, channels=1, phases=None):
+        self.table = table
+        self.labels = [CLASSES.index(label) for label in table["label"]]   # ACR2 -> 0 ... ACR5 -> 3
         self.transform = transform
-        self.channels = channels   # 3 pour les modèles préentraînés (images couleur)
+        self.channels = channels   # 3 pour les modèles préentraînés
+        self.phases = phases
 
     def __len__(self):
-        return len(self.paths)
+        return len(self.table)
 
     def __getitem__(self, index):
-        image = self.transform(preprocess(RAW_DIR / self.paths[index]))
-        if self.channels == 3:
-            image = image.repeat(3, 1, 1)   # on copie le canal gris 3 fois
+        row = self.table.iloc[index]
+        if self.phases is None:
+            image = self.transform(preprocess(RAW_DIR / row["path"]))
+            if self.channels == 3:
+                image = image.repeat(3, 1, 1)   # on copie le canal gris 3 fois
+        else:
+            # Une image à 3 canaux : canal 1 = 1re phase, canal 2 = 2e phase, canal 3 = 3e phase
+            layers = [preprocess(RAW_DIR / row[f"path_w{p}"]) for p in self.phases]
+            image = self.transform(Image.merge("RGB", layers))
         return image, self.labels[index]
 
 
-def get_dataloaders(batch_size=16, channels=1, num_workers=2, images_per_breast=None):
+def get_dataloaders(batch_size=16, channels=1, num_workers=2, images_per_breast=None, phases=None):
     """Crée les DataLoader train, val et test.
 
     images_per_breast : si on donne un nombre (ex. 64), chaque époque tire au hasard
-    ce nombre d'images dans CHAQUE sein du train. Tous les seins pèsent alors pareil,
-    et le modèle revoit moins souvent les mêmes coupes presque identiques.
+    ce nombre d'exemples dans CHAQUE sein du train. Tous les seins pèsent alors pareil.
+    phases : ex. [0, 2, 5] pour l'approche 3c (une coupe = 3 phases en 3 canaux).
     """
-    stats = load_norm_stats()
+    stats = load_norm_stats(phases)
     loaders = {}
     for name in ["train", "val", "test"]:
-        images = load_split(name)
-        dataset = MRIDataset(images,
+        table = load_split(name) if phases is None else load_multiphase_split(name, phases)
+        dataset = MRIDataset(table,
                              get_transforms(name == "train", stats["mean"], stats["std"]),
-                             channels)
+                             channels, phases)
         generator = torch.Generator().manual_seed(SEED)   # même tirage à chaque lancement
 
         sampler = None
         if name == "train" and images_per_breast:
-            # Poids d'une image = 1 / nombre d'images de son sein -> chaque sein a le même poids total
-            breast_sizes = images.groupby("breast_id")["path"].transform("size")
+            # Poids d'un exemple = 1 / nombre d'exemples de son sein -> chaque sein a le même poids total
+            breast_sizes = table.groupby("breast_id")["breast_id"].transform("size")
             sampler = WeightedRandomSampler(weights=(1 / breast_sizes).tolist(),
-                                            num_samples=images_per_breast * images["breast_id"].nunique(),
+                                            num_samples=images_per_breast * table["breast_id"].nunique(),
                                             replacement=True, generator=generator)
 
         loaders[name] = DataLoader(dataset, batch_size=batch_size,
@@ -241,22 +286,24 @@ def get_dataloaders(batch_size=16, channels=1, num_workers=2, images_per_breast=
     return loaders
 
 
-def get_class_weights(per_breast=False):
+def get_class_weights(per_breast=False, table=None):
     """Poids des classes pour la loss : une classe rare pèse plus lourd.
-    per_breast=True : on compte les seins (à utiliser avec images_per_breast)."""
-    train = load_split("train")
+    per_breast=True : on compte les seins (à utiliser avec images_per_breast).
+    table : les exemples du train réellement utilisés (par défaut : toutes les images)."""
+    train = load_split("train") if table is None else table
     if per_breast:
         train = train.drop_duplicates("breast_id")
     counts = train["label"].value_counts().reindex(CLASSES).to_numpy()
     weights = counts.sum() / (len(CLASSES) * counts)
     return torch.tensor(weights, dtype=torch.float32)
 
+
 def check_dataloaders():
-    """Vérifications de l'étape 6."""
+    """Vérifications de l'étape 6 (canal gris)."""
     import time
 
     stats = compute_norm_stats()
-    print(f"Normalisation (train, {stats['nb_images']} images) : moyenne = {stats['mean']}, écart-type = {stats['std']}")
+    print(f"Normalisation (train, {stats['nb_exemples']} images) : moyenne = {stats['mean'][0]}, écart-type = {stats['std'][0]}")
 
     weights = get_class_weights()
     print("Poids des classes :", {c: round(float(w), 3) for c, w in zip(CLASSES, weights)})
@@ -278,9 +325,41 @@ def check_dataloaders():
             break
     print(f"Lecture de 50 batchs : {time.time() - start:.1f} s")
 
+
+def check_phases(phases=(0, 2, 5)):
+    """Vérifications de l'approche 3c (3 phases en 3 canaux)."""
+    phases = list(phases)
+    for name in ["train", "val", "test"]:
+        table = load_multiphase_split(name, phases)
+        breasts = table.drop_duplicates("breast_id")
+        print(f"{name:5s} : {len(table)} coupes, {len(breasts)} seins | seins par classe :",
+              breasts["label"].value_counts().reindex(CLASSES).to_dict())
+
+    all_breasts = set(load_split("train")["breast_id"]) | set(load_split("val")["breast_id"]) | set(load_split("test")["breast_id"])
+    kept = set()
+    for name in ["train", "val", "test"]:
+        kept |= set(load_multiphase_split(name, phases)["breast_id"])
+    print("Seins écartés (phases manquantes) :", sorted(all_breasts - kept))
+
+    stats = compute_norm_stats(phases)
+    print(f"Normalisation (train, {stats['nb_exemples']} coupes) : moyennes = {stats['mean']}, écarts-types = {stats['std']}")
+
+    train_table = load_multiphase_split("train", phases)
+    weights = get_class_weights(per_breast=True, table=train_table)
+    print("Poids des classes (par sein) :", {c: round(float(w), 3) for c, w in zip(CLASSES, weights)})
+
+    loaders = get_dataloaders(batch_size=32, channels=3, images_per_breast=64, phases=phases)
+    print(f"Exemples tirés par époque (train) : {len(loaders['train'].sampler)}")
+    images, labels = next(iter(loaders["train"]))
+    print("Batch train :", tuple(images.shape), "| classes :", labels.tolist())
+    print("Moyenne par canal après normalisation :", images.mean(dim=(0, 2, 3)).numpy().round(2))
+
+
 if __name__ == "__main__":
     if "--check" in sys.argv:
         check_dataloaders()
+    elif "--check-phases" in sys.argv:
+        check_phases()
     else:
         inventory, rejected = build_inventory()
         check_inventory(inventory, rejected)
