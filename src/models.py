@@ -27,21 +27,26 @@ def conv_block(in_channels, out_channels):
 
 
 class SimpleCNN(nn.Module):
-    """CNN from scratch : 4 blocs de convolution puis un classifieur."""
+    """CNN from scratch : 4 blocs de convolution puis un classifieur.
 
-    def __init__(self, in_channels=1, num_classes=NUM_CLASSES, dropout=0.3):
+    width = nombre de filtres du 1er bloc (il double à chaque bloc) :
+      32 -> 32, 64, 128, 256 filtres (version de l'approche 1, ~390 000 paramètres)
+      16 -> 16, 32, 64, 128 filtres (version plus simple, ~98 000 paramètres)
+    """
+
+    def __init__(self, in_channels=1, num_classes=NUM_CLASSES, dropout=0.3, width=32):
         super().__init__()
         self.features = nn.Sequential(
-            conv_block(in_channels, 32),   # 224 -> 112 : bords, contrastes
-            conv_block(32, 64),            # 112 -> 56  : textures simples
-            conv_block(64, 128),           # 56  -> 28  : motifs plus complexes
-            conv_block(128, 256),          # 28  -> 14  : formes, structures
+            conv_block(in_channels, width),        # 224 -> 112 : bords, contrastes
+            conv_block(width, width * 2),          # 112 -> 56  : textures simples
+            conv_block(width * 2, width * 4),      # 56  -> 28  : motifs plus complexes
+            conv_block(width * 4, width * 8),      # 28  -> 14  : formes, structures
         )
-        self.pool = nn.AdaptiveAvgPool2d(1)      # moyenne de chaque carte -> 256 valeurs
+        self.pool = nn.AdaptiveAvgPool2d(1)        # moyenne de chaque carte -> width*8 valeurs
         self.classifier = nn.Sequential(
             nn.Flatten(),
-            nn.Dropout(dropout),                 # éteint 30 % des neurones au hasard (anti-overfitting)
-            nn.Linear(256, num_classes),         # 256 valeurs -> 4 scores (un par classe)
+            nn.Dropout(dropout),                   # éteint des neurones au hasard (anti-overfitting)
+            nn.Linear(width * 8, num_classes),     # -> 4 scores (un par classe)
         )
 
     def forward(self, x):

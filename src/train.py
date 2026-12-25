@@ -46,6 +46,7 @@ def get_args():
     # Réglages ajoutés pour l'approche 3 (régularisation du fine-tuning)
     parser.add_argument("--trainable-layers", type=int, default=2, help="blocs ResNet ré-entraînés (1 = layer4)")
     parser.add_argument("--dropout", type=float, default=0.3)
+    parser.add_argument("--cnn-width", type=int, default=32, help="filtres du 1er bloc du CNN (32, 16, 8)")
     parser.add_argument("--label-smoothing", type=float, default=0.0)
     parser.add_argument("--images-per-breast", type=int, default=None, help="images tirées par sein à chaque époque")
     # Approche 3c : phases empilées en 3 canaux, ex. --phases 0,2,5
@@ -62,11 +63,11 @@ def set_seed(seed):
     torch.cuda.manual_seed_all(seed)
 
 
-def build_model(name, trainable_layers=2, dropout=0.3, phases=None):
+def build_model(name, trainable_layers=2, dropout=0.3, phases=None, cnn_width=32):
     """Crée le modèle et indique le nombre de canaux attendus."""
     if name == "cnn":
         channels = len(phases) if phases else 1                # 1 canal (gris) ou 1 canal par phase
-        return SimpleCNN(in_channels=channels, dropout=dropout), channels    
+        return SimpleCNN(in_channels=channels, dropout=dropout, width=cnn_width), channels    
     if name == "resnet18":
         return ResNet18Classifier(trainable_layers=0, dropout=dropout), 3   # approche 2 : 3 canaux (comme ImageNet)
     if name == "resnet18_ft":
@@ -133,7 +134,7 @@ def main():
     best_path = MODELS_DIR / f"{run_name}_best.pt"   # meilleur modèle (selon la validation)
 
     # Données et modèle
-    model, channels = build_model(args.model, args.trainable_layers, args.dropout, args.phases)
+    model, channels = build_model(args.model, args.trainable_layers, args.dropout, args.phases, args.cnn_width)
     model = model.to(device)
     loaders = get_dataloaders(args.batch_size, channels, args.num_workers, args.images_per_breast, args.phases)
     per_breast = args.images_per_breast is not None   # avec ce tirage, la loss est pondérée par sein
@@ -191,6 +192,7 @@ def main():
                 "early_stopping_patience": args.patience,
                 "blocs_reentraines": args.trainable_layers if args.model == "resnet18_ft" else "-",
                 "dropout": args.dropout,
+                "cnn_width": args.cnn_width if args.model == "cnn" else "-",
                 "label_smoothing": args.label_smoothing,
                 "images_par_sein_par_epoque": args.images_per_breast or "toutes",
                 "phases": ",".join(f"W{p}" for p in args.phases) if args.phases else "une phase par image",
@@ -227,7 +229,7 @@ def main():
                 torch.save({"model": model.state_dict(), "architecture": args.model,
                             "channels": channels, "epoch": epoch,
                             "trainable_layers": args.trainable_layers, "dropout": args.dropout,
-                            "phases": args.phases}, best_path)
+                            "phases": args.phases, "cnn_width": args.cnn_width}, best_path)
             else:
                 epochs_without_progress += 1
 
